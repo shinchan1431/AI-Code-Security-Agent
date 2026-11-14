@@ -1065,3 +1065,38 @@ def test_javascript_xss_array_alias_overwrite_tainted_is_detected():
 
     assert len(xss_findings) == 1
     assert xss_findings[0]["line"] == 5
+
+def test_javascript_xss_array_map_detection():
+    fixture = (
+        Path(__file__).parent
+        / "vulnerable"
+        / "javascript_xss_array_map.js"
+    )
+
+    findings = analyze_javascript_file(str(fixture))
+
+    xss_findings = [
+        finding
+        for finding in findings
+        if finding["rule_id"] == "JS-XSS-001"
+    ]
+
+    assert len(xss_findings) == 1
+    assert xss_findings[0]["line"] == 5
+
+def test_javascript_xss_array_map_safe_is_ignored():
+    fixture = (
+        Path(__file__).parent
+        / "vulnerable"
+        / "javascript_xss_array_map_safe.js"
+    )
+
+    findings = analyze_javascript_file(str(fixture))
+
+    xss_findings = [
+        finding
+        for finding in findings
+        if finding["rule_id"] == "JS-XSS-001"
+    ]
+
+    assert findings == []
