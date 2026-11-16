@@ -1100,3 +1100,22 @@ def test_javascript_xss_array_map_safe_is_ignored():
     ]
 
     assert findings == []
+
+
+def test_javascript_xss_array_alias_reassignment_preserves_original_is_detected():
+    fixture = (
+        Path(__file__).parent
+        / "vulnerable"
+        / "javascript_xss_array_alias_reassignment.js"
+    )
+
+    findings = analyze_javascript_file(str(fixture))
+
+    xss_findings = [
+        finding
+        for finding in findings
+        if finding["rule_id"] == "JS-XSS-001"
+    ]
+
+    assert len(xss_findings) == 1
+    assert xss_findings[0]["line"] == 4

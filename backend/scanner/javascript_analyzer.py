@@ -260,8 +260,20 @@ def analyze_javascript_file(file_path: str) -> list[dict]:
         original_group = get_array_alias_group(original_name)
         merged_group = alias_group | original_group
 
+        # Preserve tainted indices that existed before the alias was created.
+        tainted_indices = {
+            index
+            for array_name, index in tainted_array_indices
+            if array_name in merged_group
+        }
+
         for member in merged_group:
             array_alias_groups[member] = merged_group
+
+        # Share existing taint across all aliases.
+        for member in merged_group:
+            for index in tainted_indices:
+                tainted_array_indices.add((member, index))
 
     def update_array_index_taint(array_name, index, is_tainted):
         for member in get_array_alias_group(array_name):
@@ -997,23 +1009,28 @@ def analyze_javascript_file(file_path: str) -> list[dict]:
             line,
         )
         array_source_match = re.search(
-            r"\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*\[(.*)\]",
+            r"^\s*(?:(?:const|let|var)\s+)?"
+            r"([A-Za-z_$][\w$]*)\s*=\s*\[(.*)\]\s*;?\s*$",
             line,
         )
 
         if array_source_match:
             array_name = array_source_match.group(1)
             array_contents = array_source_match.group(2)
+            detach_array_alias(array_name)
             known_array_names.add(array_name)
             array_alias_groups.setdefault(array_name, {array_name})
 
-            for index, element in enumerate(_split_array_elements(array_contents)):
-                if (
+            for index, element in enumerate(
+                _split_array_elements(array_contents)
+            ):
+                is_tainted = (
                     re.search(
                         r"(?:request\.(?:query|body|params)\.[A-Za-z_$][\w$]*|"
                         r"window\.location(?:\.[A-Za-z_$][\w$]*)?)",
                         element,
                     )
+                    is not None
                     or any(
                         re.search(
                             rf"\b{re.escape(tainted_variable)}\b",
@@ -1021,8 +1038,13 @@ def analyze_javascript_file(file_path: str) -> list[dict]:
                         )
                         for tainted_variable in user_controlled_variables
                     )
-                ):
-                    update_array_index_taint(array_name, index, True)
+                )
+
+                update_array_index_taint(
+                    array_name,
+                    index,
+                    is_tainted,
+                )
         # Track taint changes to numeric array index assignments.
         array_index_assignment_match = re.search(
             r"^\s*([A-Za-z_$][\w$]*)\s*\[\s*(\d+)\s*\]\s*=\s*(.+?)\s*;?\s*$",
@@ -1507,7 +1529,7 @@ def analyze_javascript_file(file_path: str) -> list[dict]:
         # when their input is user-controlled.
         xss_patterns = [
             (
-                r"\.innerHTML\s*=\s*([A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*)\s*;?",
+                r"\.innerHTML\s*=\s*([A-Za-z_$][\w$]*(?:\[\s*\d+\s*\]|\.[A-Za-z_$][\w$]*)*)\s*;?",
                 "JavaScript innerHTML assignment detected.",
             ),
             (
@@ -1545,19 +1567,39 @@ def analyze_javascript_file(file_path: str) -> list[dict]:
         for pattern, evidence in xss_patterns:
             match = re.search(pattern, line)
 
-            if (
-                match
-                and (
-                    match.group(1) in effective_tainted_variables
-                    or match.group(1) in tainted_object_properties
-                )
-            ):
-                finding = create_xss_finding(
-                    file_path=file_path,
-                    line_number=line_number,
-                    evidence=evidence,
+            if match:
+                matched_expression = match.group(1)
+
+                is_tainted = (
+                    matched_expression in effective_tainted_variables
+                    or matched_expression in tainted_object_properties
                 )
 
-                findings.append(finding)
+                array_index_match = re.fullmatch(
+                    r"([A-Za-z_$][\w$]*)\[\s*(\d+)\s*\]",
+                    matched_expression,
+                )
+
+                if array_index_match:
+                    array_name = array_index_match.group(1)
+                    array_index = int(array_index_match.group(2))
+
+                    is_tainted = (
+                        is_tainted
+                        or array_name in effective_tainted_variables
+                        or any(
+                            (member, array_index) in tainted_array_indices
+                            for member in get_array_alias_group(array_name)
+                        )
+                    )
+
+                if is_tainted:
+                    finding = create_xss_finding(
+                        file_path=file_path,
+                        line_number=line_number,
+                        evidence=evidence,
+                    )
+
+                    findings.append(finding)
 
     return findings
