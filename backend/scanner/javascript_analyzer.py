@@ -233,7 +233,48 @@ def _propagate_nested_object_destructuring(
     user_controlled_variables: set,
 ) -> None:
     """Propagate taint through nested object destructuring patterns."""
-    for property_spec in _split_array_elements(pattern):
+    property_specs = _split_array_elements(pattern)
+    excluded_properties = set()
+    rest_binding = None
+
+    # Identify properties excluded from the rest object.
+    for spec in property_specs:
+        spec = spec.strip()
+
+        rest_match = re.fullmatch(
+            r"\.\.\.\s*([A-Za-z_$][\w$]*)",
+            spec,
+        )
+
+        if rest_match:
+            rest_binding = rest_match.group(1)
+            continue
+
+        property_match = re.match(
+            r"([A-Za-z_$][\w$]*)\s*(?::|=|$)",
+            spec,
+        )
+
+        if property_match:
+            excluded_properties.add(property_match.group(1))
+
+    # Copy tainted properties that remain after exclusions.
+    if rest_binding:
+        source_prefix = f"{object_path}."
+
+        for property_path in list(tainted_object_properties):
+            if not property_path.startswith(source_prefix):
+                continue
+
+            remaining_path = property_path[len(source_prefix):]
+            top_level_property = remaining_path.split(".", 1)[0]
+
+            if top_level_property not in excluded_properties:
+                tainted_object_properties.add(
+                    f"{rest_binding}.{remaining_path}"
+                )
+
+    for property_spec in property_specs:
         property_spec = property_spec.strip()
 
         if not property_spec:

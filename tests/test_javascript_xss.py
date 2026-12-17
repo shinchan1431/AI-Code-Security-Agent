@@ -1158,3 +1158,40 @@ def test_javascript_xss_nested_object_destructuring_with_default():
 
     assert len(xss_findings) == 1
     assert xss_findings[0]["line"] == 11
+
+
+def test_javascript_xss_object_rest_destructuring():
+    fixture = (
+        Path(__file__).parent
+        / "vulnerable"
+        / "javascript_xss_object_rest_destructuring.js"
+    )
+
+    findings = analyze_javascript_file(str(fixture))
+
+    xss_findings = [
+        finding
+        for finding in findings
+        if finding["rule_id"] == "JS-XSS-001"
+    ]
+
+    assert len(xss_findings) == 1
+    assert xss_findings[0]["line"] == 8
+
+
+def test_javascript_xss_object_rest_excludes_tainted_property():
+    fixture = (
+        Path(__file__).parent
+        / "vulnerable"
+        / "javascript_xss_object_rest_excluded.js"
+    )
+
+    findings = analyze_javascript_file(str(fixture))
+
+    xss_findings = [
+        finding
+        for finding in findings
+        if finding["rule_id"] == "JS-XSS-001"
+    ]
+
+    assert len(xss_findings) == 0
