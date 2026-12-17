@@ -226,6 +226,66 @@ def _split_array_elements(array_contents: str) -> list[str]:
     return elements
 
 
+def _propagate_nested_object_destructuring(
+    pattern: str,
+    object_path: str,
+    tainted_object_properties: set,
+    user_controlled_variables: set,
+) -> None:
+    """Propagate taint through nested object destructuring patterns."""
+    for property_spec in _split_array_elements(pattern):
+        property_spec = property_spec.strip()
+
+        if not property_spec:
+            continue
+
+        property_match = re.fullmatch(
+            r"([A-Za-z_$][\w$]*)\s*:\s*(.+)",
+            property_spec,
+            re.DOTALL,
+        )
+
+        if property_match:
+            property_name = property_match.group(1)
+            binding = property_match.group(2).strip()
+        else:
+            shorthand_match = re.fullmatch(
+                r"([A-Za-z_$][\w$]*)(?:\s*=\s*.+)?",
+                property_spec,
+                re.DOTALL,
+            )
+
+            if not shorthand_match:
+                continue
+
+            property_name = shorthand_match.group(1)
+            binding = property_spec
+
+        full_property_path = f"{object_path}.{property_name}"
+
+        nested_pattern_match = re.fullmatch(
+            r"\{\s*(.*)\s*\}",
+            binding,
+            re.DOTALL,
+        )
+
+        if nested_pattern_match:
+            _propagate_nested_object_destructuring(
+                nested_pattern_match.group(1),
+                full_property_path,
+                tainted_object_properties,
+                user_controlled_variables,
+            )
+            continue
+
+        # Remove a default value from the destructured binding.
+        binding = re.split(r"\s*=\s*", binding, maxsplit=1)[0].strip()
+
+        if re.fullmatch(r"[A-Za-z_$][\w$]*", binding):
+            if full_property_path in tainted_object_properties:
+                user_controlled_variables.add(binding)
+
+
 def analyze_javascript_file(file_path: str) -> list[dict]:
     """
     Analyze a JavaScript or TypeScript file for dangerous patterns.
@@ -1498,32 +1558,45 @@ def analyze_javascript_file(file_path: str) -> list[dict]:
                         )
                         break
         # Propagate taint through object destructuring.
-        object_destructuring_match = re.fullmatch(
-            r"\s*(?:const|let|var)\s+"
-            r"\{\s*(.*?)\s*\}\s*=\s*"
-            r"([A-Za-z_$][\w$]*)\s*;?",
+        destructuring_start = re.match(
+            r"\s*(?:const|let|var)\s+\{",
             line,
         )
 
-        if object_destructuring_match:
-            destructured_properties = object_destructuring_match.group(1)
-            object_name = object_destructuring_match.group(2)
+        if destructuring_start:
+            declaration = line
 
-            for property_spec in destructured_properties.split(","):
-                property_match = re.fullmatch(
-                    r"\s*([A-Za-z_$][\w$]*)"
-                    r"(?:\s*:\s*([A-Za-z_$][\w$]*))?\s*",
-                    property_spec,
+            # Collect the remaining lines of a multiline declaration.
+            for next_index in range(line_number, len(lines)):
+                if re.search(
+                    r"\}\s*=\s*[A-Za-z_$][\w$]*\s*;?\s*$",
+                    declaration,
+                ):
+                    break
+
+                declaration += "\n" + lines[next_index]
+
+            object_destructuring_match = re.fullmatch(
+                r"\s*(?:const|let|var)\s+"
+                r"\{\s*(.*?)\s*\}\s*=\s*"
+                r"([A-Za-z_$][\w$]*)\s*;?\s*",
+                declaration,
+                re.DOTALL,
+            )
+
+            if object_destructuring_match:
+                destructured_properties = (
+                    object_destructuring_match.group(1)
+                )
+                object_name = object_destructuring_match.group(2)
+
+                _propagate_nested_object_destructuring(
+                    destructured_properties,
+                    object_name,
+                    tainted_object_properties,
+                    user_controlled_variables,
                 )
 
-                if not property_match:
-                    continue
-
-                property_name = property_match.group(1)
-                variable_name = property_match.group(2) or property_name
-
-                if f"{object_name}.{property_name}" in tainted_object_properties:
-                    user_controlled_variables.add(variable_name)
 
         # Detect dangerous JavaScript HTML/document sinks
         # when their input is user-controlled.

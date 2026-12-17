@@ -1119,3 +1119,42 @@ def test_javascript_xss_array_alias_reassignment_preserves_original_is_detected(
 
     assert len(xss_findings) == 1
     assert xss_findings[0]["line"] == 4
+
+
+def test_javascript_xss_nested_object_destructuring():
+    fixture = (
+        Path(__file__).parent
+        / "vulnerable"
+        / "javascript_xss_nested_object_destructuring.js"
+    )
+
+    findings = analyze_javascript_file(str(fixture))
+
+    xss_findings = [
+        finding
+        for finding in findings
+        if finding["rule_id"] == "JS-XSS-001"
+    ]
+
+    assert len(xss_findings) == 1
+    assert xss_findings[0]["line"] == 11
+
+
+
+def test_javascript_xss_nested_object_destructuring_with_default():
+    fixture = (
+        Path(__file__).parent
+        / "vulnerable"
+        / "javascript_xss_nested_object_destructuring_default.js"
+    )
+
+    findings = analyze_javascript_file(str(fixture))
+
+    xss_findings = [
+        finding
+        for finding in findings
+        if finding["rule_id"] == "JS-XSS-001"
+    ]
+
+    assert len(xss_findings) == 1
+    assert xss_findings[0]["line"] == 11
