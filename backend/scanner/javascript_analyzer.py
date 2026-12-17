@@ -1421,6 +1421,61 @@ def analyze_javascript_file(file_path: str) -> list[dict]:
                     )
                 }
             )
+        # Copy tainted property paths through object spread.
+        object_spread_match = re.search(
+            r"^\s*(?:const|let|var)\s+"
+            r"([A-Za-z_$][\w$]*)\s*=\s*\{(.*)\}\s*;?\s*$",
+            line,
+        )
+
+        if object_spread_match:
+            copied_object = object_spread_match.group(1)
+            object_entries = _split_array_elements(
+                object_spread_match.group(2)
+            )
+
+            for entry in object_entries:
+                spread_match = re.fullmatch(
+                    r"\s*\.\.\.\s*([A-Za-z_$][\w$]*)\s*",
+                    entry,
+                )
+
+                if spread_match:
+                    source_object = spread_match.group(1)
+                    source_prefix = f"{source_object}."
+
+                    for property_reference in list(
+                        tainted_object_properties
+                    ):
+                        if property_reference.startswith(source_prefix):
+                            copied_property = (
+                                f"{copied_object}."
+                                + property_reference[len(source_prefix):]
+                            )
+
+                            tainted_object_properties.add(copied_property)
+
+                    continue
+
+                explicit_property_match = re.match(
+                    r"\s*([A-Za-z_$][\w$]*)\s*:",
+                    entry,
+                )
+
+                if explicit_property_match:
+                    property_name = explicit_property_match.group(1)
+                    copied_prefix = f"{copied_object}.{property_name}"
+
+                    tainted_object_properties.difference_update(
+                        {
+                            property_reference
+                            for property_reference in tainted_object_properties
+                            if property_reference == copied_prefix
+                            or property_reference.startswith(
+                                copied_prefix + "."
+                            )
+                        }
+                    )
         # Track array aliases as shared groups instead of copying tainted indices.
         array_alias_match = re.search(
             r"^\s*(?:const|let|var)\s+"
