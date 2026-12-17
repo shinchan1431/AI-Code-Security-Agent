@@ -1,4 +1,51 @@
 import re
+
+
+def _count_closing_braces_outside_strings(
+    line: str,
+    in_block_comment: bool = False,
+) -> tuple[int, bool]:
+    """Count closing braces outside strings and comments."""
+    closing_braces = 0
+    quote = None
+    escaped = False
+    index = 0
+
+    while index < len(line):
+        char = line[index]
+        next_char = line[index + 1] if index + 1 < len(line) else ""
+
+        if in_block_comment:
+            if char == "*" and next_char == "/":
+                in_block_comment = False
+                index += 2
+                continue
+            index += 1
+            continue
+
+        if quote:
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == quote:
+                quote = None
+        elif char in ("'", '"', "`"):
+            quote = char
+        elif char == "/" and next_char == "/":
+            break
+        elif char == "/" and next_char == "*":
+            in_block_comment = True
+            index += 2
+            continue
+        elif char == "}":
+            closing_braces += 1
+
+        index += 1
+
+    return closing_braces, in_block_comment
+
+
 class TaintState:
     """Track variables and properties that carry user-controlled data."""
 
@@ -147,6 +194,139 @@ from backend.scanner.rules import (
 )
 
 
+def _split_array_elements(array_contents: str) -> list[str]:
+    """Split array elements on commas outside strings and nested brackets."""
+    elements = []
+    start = 0
+    quote = None
+    escaped = False
+    nesting = 0
+
+    for index, char in enumerate(array_contents):
+        if quote:
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == quote:
+                quote = None
+            continue
+
+        if char in ("'", '"', "`"):
+            quote = char
+        elif char in "([{":
+            nesting += 1
+        elif char in ")]}":
+            nesting -= 1
+        elif char == "," and nesting == 0:
+            elements.append(array_contents[start:index])
+            start = index + 1
+
+    elements.append(array_contents[start:])
+    return elements
+
+
+def _propagate_nested_object_destructuring(
+    pattern: str,
+    object_path: str,
+    tainted_object_properties: set,
+    user_controlled_variables: set,
+) -> None:
+    """Propagate taint through nested object destructuring patterns."""
+    property_specs = _split_array_elements(pattern)
+    excluded_properties = set()
+    rest_binding = None
+
+    # Identify properties excluded from the rest object.
+    for spec in property_specs:
+        spec = spec.strip()
+
+        rest_match = re.fullmatch(
+            r"\.\.\.\s*([A-Za-z_$][\w$]*)",
+            spec,
+        )
+
+        if rest_match:
+            rest_binding = rest_match.group(1)
+            continue
+
+        property_match = re.match(
+            r"([A-Za-z_$][\w$]*)\s*(?::|=|$)",
+            spec,
+        )
+
+        if property_match:
+            excluded_properties.add(property_match.group(1))
+
+    # Copy tainted properties that remain after exclusions.
+    if rest_binding:
+        source_prefix = f"{object_path}."
+
+        for property_path in list(tainted_object_properties):
+            if not property_path.startswith(source_prefix):
+                continue
+
+            remaining_path = property_path[len(source_prefix):]
+            top_level_property = remaining_path.split(".", 1)[0]
+
+            if top_level_property not in excluded_properties:
+                tainted_object_properties.add(
+                    f"{rest_binding}.{remaining_path}"
+                )
+
+    for property_spec in property_specs:
+        property_spec = property_spec.strip()
+
+        if not property_spec:
+            continue
+
+        property_match = re.fullmatch(
+            r"([A-Za-z_$][\w$]*)\s*:\s*(.+)",
+            property_spec,
+            re.DOTALL,
+        )
+
+        if property_match:
+            property_name = property_match.group(1)
+            binding = property_match.group(2).strip()
+        else:
+            shorthand_match = re.fullmatch(
+                r"([A-Za-z_$][\w$]*)(?:\s*=\s*.+)?",
+                property_spec,
+                re.DOTALL,
+            )
+
+            if not shorthand_match:
+                continue
+
+            property_name = shorthand_match.group(1)
+            binding = property_spec
+
+        full_property_path = f"{object_path}.{property_name}"
+
+        nested_pattern_match = re.fullmatch(
+            r"\{\s*(.*)\s*\}",
+            binding,
+            re.DOTALL,
+        )
+
+        if nested_pattern_match:
+            _propagate_nested_object_destructuring(
+                nested_pattern_match.group(1),
+                full_property_path,
+                tainted_object_properties,
+                user_controlled_variables,
+            )
+            continue
+
+        # Remove a default value from the destructured binding.
+        binding = re.split(r"\s*=\s*", binding, maxsplit=1)[0].strip()
+
+        if re.fullmatch(r"[A-Za-z_$][\w$]*", binding):
+            if full_property_path in tainted_object_properties:
+                user_controlled_variables.add(binding)
+
+
 def analyze_javascript_file(file_path: str) -> list[dict]:
     """
     Analyze a JavaScript or TypeScript file for dangerous patterns.
@@ -159,7 +339,51 @@ def analyze_javascript_file(file_path: str) -> list[dict]:
     taint_state = TaintState()
 
     user_controlled_variables = taint_state.variables
+    tainted_array_indices = set()
+    array_alias_groups = {}
+    known_array_names = set()
     tainted_object_properties = taint_state.object_properties
+
+    def get_array_alias_group(array_name):
+        return set(array_alias_groups.get(array_name, {array_name}))
+
+    def detach_array_alias(array_name):
+        previous_group = get_array_alias_group(array_name)
+        remaining_group = previous_group - {array_name}
+
+        for member in remaining_group:
+            array_alias_groups[member] = remaining_group
+
+        array_alias_groups[array_name] = {array_name}
+
+    def link_array_alias(alias_name, original_name):
+        alias_group = get_array_alias_group(alias_name)
+        original_group = get_array_alias_group(original_name)
+        merged_group = alias_group | original_group
+
+        # Preserve tainted indices that existed before the alias was created.
+        tainted_indices = {
+            index
+            for array_name, index in tainted_array_indices
+            if array_name in merged_group
+        }
+
+        for member in merged_group:
+            array_alias_groups[member] = merged_group
+
+        # Share existing taint across all aliases.
+        for member in merged_group:
+            for index in tainted_indices:
+                tainted_array_indices.add((member, index))
+
+    def update_array_index_taint(array_name, index, is_tainted):
+        for member in get_array_alias_group(array_name):
+            index_reference = (member, index)
+
+            if is_tainted:
+                tainted_array_indices.add(index_reference)
+            else:
+                tainted_array_indices.discard(index_reference)
 
     tainted_function_parameters = {}
     prototype_pollution_keys = set()
@@ -180,6 +404,71 @@ def analyze_javascript_file(file_path: str) -> list[dict]:
         ]
 
     lines = source_code.splitlines()
+
+    # Track tainted values inside multiline nested object literals.
+    nested_object_stack = []
+    in_block_comment = False
+
+    for object_line in lines:
+        root_object_match = re.match(
+            r"^\s*(?:const|let|var)\s+"
+            r"([A-Za-z_$][\w$]*)\s*=\s*\{\s*$",
+            object_line,
+        )
+
+        if root_object_match:
+            nested_object_stack.append(
+                (root_object_match.group(1), [])
+            )
+            continue
+
+        nested_property_match = re.match(
+            r"^\s*([A-Za-z_$][\w$]*)\s*:\s*\{\s*$",
+            object_line,
+        )
+
+        if nested_property_match and nested_object_stack:
+            root_name, property_path = nested_object_stack[-1]
+            nested_object_stack.append(
+                (
+                    root_name,
+                    property_path
+                    + [nested_property_match.group(1)],
+                )
+            )
+            continue
+
+        leaf_property_match = re.match(
+            r"^\s*([A-Za-z_$][\w$]*)\s*:\s*(.+?)\s*,?\s*$",
+            object_line,
+        )
+
+        if leaf_property_match and nested_object_stack:
+            property_name = leaf_property_match.group(1)
+            property_value = leaf_property_match.group(2)
+
+            if re.search(
+                r"\b(?:request|req)\."
+                r"(?:query|body|params)\b|"
+                r"\bwindow\.location\b",
+                property_value,
+            ):
+                root_name, property_path = nested_object_stack[-1]
+                full_property_path = ".".join(
+                    [root_name] + property_path + [property_name]
+                )
+                tainted_object_properties.add(full_property_path)
+    # Preserve block-comment state between source lines.
+    closing_braces, in_block_comment = (
+        _count_closing_braces_outside_strings(
+            object_line,
+            in_block_comment,
+        )
+    )
+
+    for _ in range(closing_braces):
+        if nested_object_stack:
+            nested_object_stack.pop()
 
     # Track simple function definitions and their parameter ranges.
 
@@ -418,7 +707,247 @@ def analyze_javascript_file(file_path: str) -> list[dict]:
                         function_name,
                         set(),
                     ).add(parameters[index])
+    # Mark lines inside common brace-delimited control-flow blocks.
+    # This conservative approximation avoids clearing taint when a
+    # conditional safe overwrite might not execute.
+    conditional_block_depths = []
+    conditional_line_flags = [False] * len(lines)
+    brace_depth = 0
+
+    for source_index, source_line in enumerate(lines):
+        while (
+            conditional_block_depths
+            and brace_depth < conditional_block_depths[-1]
+        ):
+            conditional_block_depths.pop()
+
+        conditional_line_flags[source_index] = bool(
+            conditional_block_depths
+        )
+
+        opening_braces = source_line.count("{")
+        closing_braces = source_line.count("}")
+        next_depth = brace_depth + opening_braces - closing_braces
+
+        is_control_header = re.match(
+            r"^\s*(?:}\s*)?(?:if\s*\(|else\b|switch\s*\(|"
+            r"for\s*\(|while\s*\(|catch\s*\().*\{",
+            source_line,
+        )
+
+        if is_control_header and next_depth > brace_depth:
+            conditional_block_depths.append(next_depth)
+
+        brace_depth = next_depth
+
+    # Recognize only simple, adjacent if/else branches that both assign
+    # quoted string literals to the same property. This is deliberately
+    # not a general JavaScript parser.
+    paired_safe_conditional_lines = set()
+    identifier_pattern = r"[A-Za-z_$][\w$]*"
+    safe_literal_pattern = r"""(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')"""
+
+    for branch_index in range(len(lines) - 4):
+        if not re.match(
+            r"^\s*if\s*\(.+\)\s*\{\s*$",
+            lines[branch_index],
+        ):
+            continue
+        if conditional_line_flags[branch_index]:
+            continue
+
+        first_assignment = re.match(
+            rf"^\s*({identifier_pattern})\.({identifier_pattern})"
+            rf"\s*=\s*({safe_literal_pattern})\s*;?\s*$",
+            lines[branch_index + 1],
+        )
+        else_header = re.match(
+            r"^\s*\}\s*else\s*\{\s*$",
+            lines[branch_index + 2],
+        )
+        second_assignment = re.match(
+            rf"^\s*({identifier_pattern})\.({identifier_pattern})"
+            rf"\s*=\s*({safe_literal_pattern})\s*;?\s*$",
+            lines[branch_index + 3],
+        )
+        closing_brace = re.match(
+            r"^\s*\}\s*;?\s*$",
+            lines[branch_index + 4],
+        )
+
+        if not all((
+            first_assignment,
+            else_header,
+            second_assignment,
+            closing_brace,
+        )):
+            continue
+
+        first_property = first_assignment.group(1, 2)
+        second_property = second_assignment.group(1, 2)
+
+        if first_property == second_property:
+            paired_safe_conditional_lines.update({
+                branch_index + 1,
+                branch_index + 3,
+            })
+
+
+    object_alias_groups = {}
+
     for line_number, line in enumerate(lines, start=1):
+        # Propagate object-property taint through function mutations.
+        # Process calls in source order so a safe overwrite clears taint.
+        for function_name, function_info in function_definitions.items():
+            current_index = line_number - 1
+
+            # Do not interpret function declarations or body lines as calls.
+            if (
+                function_info["start"]
+                <= current_index
+                <= function_info["end"]
+            ):
+                continue
+
+            for call_match in re.finditer(
+                rf"\b{re.escape(function_name)}\s*\(([^)]*)\)",
+                line,
+            ):
+                arguments = [
+                    argument.strip()
+                    for argument in call_match.group(1).split(",")
+                ]
+                parameters = function_info["parameters"]
+
+                for body_index in range(
+                    function_info["start"],
+                    function_info["end"] + 1,
+                ):
+                    mutation_match = re.search(
+                        r"\b([A-Za-z_$][\w$]*)\.([A-Za-z_$][\w$]*)"
+                        r"\s*=\s*(.+?)\s*;?\s*$",
+                        lines[body_index],
+                    )
+
+                    if not mutation_match:
+                        continue
+
+                    object_parameter = mutation_match.group(1)
+                    property_name = mutation_match.group(2)
+                    assigned_expression = mutation_match.group(3).strip()
+
+                    if object_parameter not in parameters:
+                        continue
+
+                    object_index = parameters.index(object_parameter)
+                    if object_index >= len(arguments):
+                        continue
+
+                    object_argument = arguments[object_index]
+                    if not re.fullmatch(
+                        r"[A-Za-z_$][\w$]*",
+                        object_argument,
+                    ):
+                        continue
+
+                    value_is_tainted = bool(
+                        re.search(
+                            r"\b(?:request|req)\."
+                            r"(?:query|body|params)\."
+                            r"[A-Za-z_$][\w$]*",
+                            assigned_expression,
+                        )
+                    ) or bool(
+                        re.search(
+                            r"\bwindow\.location\b",
+                            assigned_expression,
+                        )
+                    )
+
+                    if (
+                        not value_is_tainted
+                        and assigned_expression in parameters
+                    ):
+                        value_index = parameters.index(
+                            assigned_expression
+                        )
+
+                        if value_index < len(arguments):
+                            value_argument = arguments[value_index]
+
+                            value_is_tainted = bool(
+                                re.search(
+                                    r"\b(?:request|req)\."
+                                    r"(?:query|body|params)\."
+                                    r"[A-Za-z_$][\w$]*",
+                                    value_argument,
+                                )
+                            ) or bool(
+                                re.search(
+                                    r"\bwindow\.location\b",
+                                    value_argument,
+                                )
+                            )
+
+                            if re.fullmatch(
+                                r"[A-Za-z_$][\w$]*",
+                                value_argument,
+                            ):
+                                value_is_tainted = (
+                                    value_is_tainted
+                                    or value_argument
+                                    in user_controlled_variables
+                                )
+
+                            if re.fullmatch(
+                                r"[A-Za-z_$][\w$]*\."
+                                r"[A-Za-z_$][\w$]*",
+                                value_argument,
+                            ):
+                                value_is_tainted = (
+                                    value_is_tainted
+                                    or value_argument
+                                    in tainted_object_properties
+                                )
+                    # Propagate taint when copying a property from
+                    # another object passed to the function.
+                    property_source_match = re.fullmatch(
+                        r"([A-Za-z_$][\w$]*)\.([A-Za-z_$][\w$]*)",
+                        assigned_expression,
+                    )
+
+                    if property_source_match:
+                        source_parameter = property_source_match.group(1)
+                        source_property = property_source_match.group(2)
+
+                        if source_parameter in parameters:
+                            source_index = parameters.index(
+                                source_parameter
+                            )
+
+                            if source_index < len(arguments):
+                                source_argument = arguments[source_index]
+
+                                if re.fullmatch(
+                                    r"[A-Za-z_$][\w$]*",
+                                    source_argument,
+                                ):
+                                    value_is_tainted = (
+                                        value_is_tainted
+                                        or (
+                                            f"{source_argument}.{source_property}"
+                                            in tainted_object_properties
+                                        )
+                                    )
+                    property_reference = (
+                        f"{object_argument}.{property_name}"
+                    )
+
+                    if value_is_tainted:
+                        tainted_object_properties.add(property_reference)
+                    else:
+                        tainted_object_properties.discard(property_reference)
+
         effective_tainted_variables = set(user_controlled_variables)
         # Track user-controlled property keys.
         property_key_match = re.search(
@@ -580,6 +1109,75 @@ def analyze_javascript_file(file_path: str) -> list[dict]:
             r"window\.location(?:\.[A-Za-z_$][\w$]*)?)",
             line,
         )
+        array_source_match = re.search(
+            r"^\s*(?:(?:const|let|var)\s+)?"
+            r"([A-Za-z_$][\w$]*)\s*=\s*\[(.*)\]\s*;?\s*$",
+            line,
+        )
+
+        if array_source_match:
+            array_name = array_source_match.group(1)
+            array_contents = array_source_match.group(2)
+            detach_array_alias(array_name)
+            known_array_names.add(array_name)
+            array_alias_groups.setdefault(array_name, {array_name})
+
+            for index, element in enumerate(
+                _split_array_elements(array_contents)
+            ):
+                is_tainted = (
+                    re.search(
+                        r"(?:request\.(?:query|body|params)\.[A-Za-z_$][\w$]*|"
+                        r"window\.location(?:\.[A-Za-z_$][\w$]*)?)",
+                        element,
+                    )
+                    is not None
+                    or any(
+                        re.search(
+                            rf"\b{re.escape(tainted_variable)}\b",
+                            element,
+                        )
+                        for tainted_variable in user_controlled_variables
+                    )
+                )
+
+                update_array_index_taint(
+                    array_name,
+                    index,
+                    is_tainted,
+                )
+        # Track taint changes to numeric array index assignments.
+        array_index_assignment_match = re.search(
+            r"^\s*([A-Za-z_$][\w$]*)\s*\[\s*(\d+)\s*\]\s*=\s*(.+?)\s*;?\s*$",
+            line,
+        )
+
+        if array_index_assignment_match:
+            array_name = array_index_assignment_match.group(1)
+            array_index = int(array_index_assignment_match.group(2))
+            assigned_expression = array_index_assignment_match.group(3)
+
+            if array_name in known_array_names:
+                is_tainted = bool(
+                    re.search(
+                        r"(?:request\.(?:query|body|params)\.[A-Za-z_$][\w$]*|"
+                        r"window\.location(?:\.[A-Za-z_$][\w$]*)?)",
+                        assigned_expression,
+                    )
+                    or any(
+                        re.search(
+                            rf"\b{re.escape(tainted_variable)}\b",
+                            assigned_expression,
+                        )
+                        for tainted_variable in user_controlled_variables
+                    )
+                )
+
+                update_array_index_taint(
+                    array_name,
+                    array_index,
+                    is_tainted,
+                )
 
         if user_input_match:
             user_controlled_variables.add(user_input_match.group(1))
@@ -594,7 +1192,7 @@ def analyze_javascript_file(file_path: str) -> list[dict]:
             variable_name = reassignment_match.group(1)
             assigned_expression = reassignment_match.group(2)
 
-            # User-controlled source → tainted.
+            # User-controlled source -> tainted.
             if re.search(
                 r"(?:request\.(?:query|body|params)\.[A-Za-z_$][\w$]*|"
                 r"window\.location(?:\.[A-Za-z_$][\w$]*)?)",
@@ -602,7 +1200,7 @@ def analyze_javascript_file(file_path: str) -> list[dict]:
             ):
                 user_controlled_variables.add(variable_name)
 
-            # Derived from an already-tainted variable → tainted.
+            # Derived from an already-tainted variable -> tainted.
             elif taint_state.propagate_from_expression(
                 variable_name,
                 assigned_expression,
@@ -613,6 +1211,34 @@ def analyze_javascript_file(file_path: str) -> list[dict]:
             else:
                 user_controlled_variables.discard(variable_name)
 
+        # Propagate taint through array destructuring.
+        array_destructuring_match = re.fullmatch(
+            r"\s*(?:const|let|var)\s+"
+            r"\[\s*(.*?)\s*\]\s*=\s*"
+            r"([A-Za-z_$][\w$]*)\s*;?",
+            line,
+        )
+
+        if array_destructuring_match:
+            destructured_variables = array_destructuring_match.group(1)
+            array_name = array_destructuring_match.group(2)
+
+            for index, variable in enumerate(
+                destructured_variables.split(",")
+            ):
+                variable = variable.strip()
+
+                if not re.fullmatch(
+                    r"[A-Za-z_$][\w$]*",
+                    variable,
+                ):
+                    continue
+
+                if any(
+                    (member, index) in tainted_array_indices
+                    for member in get_array_alias_group(array_name)
+                ):
+                    user_controlled_variables.add(variable)
         # Propagate taint through derived variables.
         derived_variable_match = re.search(
             r"\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*(.+)",
@@ -624,6 +1250,33 @@ def analyze_javascript_file(file_path: str) -> list[dict]:
             assigned_expression = derived_variable_match.group(2)
 
             effective_tainted_variables = set(user_controlled_variables)
+            array_index_match = re.fullmatch(
+                r"\s*([A-Za-z_$][\w$]*)\s*\[\s*(\d+)\s*\]\s*;?",
+                assigned_expression,
+            )
+
+            if array_index_match:
+                array_name = array_index_match.group(1)
+                array_index = int(array_index_match.group(2))
+
+                if (array_name, array_index) in tainted_array_indices:
+                    user_controlled_variables.add(variable_name)
+                    effective_tainted_variables.add(variable_name)
+            else:
+                dynamic_array_index_match = re.fullmatch(
+                    r"\s*([A-Za-z_$][\w$]*)\s*\[\s*[A-Za-z_$][\w$]*\s*\]\s*;?",
+                    assigned_expression,
+                )
+
+                if dynamic_array_index_match:
+                    array_name = dynamic_array_index_match.group(1)
+
+                    if any(
+                        tracked_array == array_name
+                        for tracked_array, _ in tainted_array_indices
+                    ):
+                        user_controlled_variables.add(variable_name)
+                        effective_tainted_variables.add(variable_name)
             # Propagate SSRF taint through derived variables.
             if any(
                 re.search(
@@ -735,12 +1388,29 @@ def analyze_javascript_file(file_path: str) -> list[dict]:
         # Clear previously tracked object-property taint when an
         # object variable is reassigned to a new object.
         object_reassignment_match = re.search(
-            r"^\s*([A-Za-z_$][\w$]*)\s*=\s*\{\s*$",
+            r"^\s*([A-Za-z_$][\w$]*)\s*=\s*\{",
             line,
         )
 
         if object_reassignment_match:
             reassigned_object = object_reassignment_match.group(1)
+
+            # Reassignment to a new object breaks this variable's
+            # previous alias relationship.
+            previous_group = set(
+                object_alias_groups.get(
+                    reassigned_object,
+                    {reassigned_object},
+                )
+            )
+            remaining_group = previous_group - {reassigned_object}
+
+            for member in remaining_group:
+                object_alias_groups[member] = remaining_group
+
+            object_alias_groups[reassigned_object] = {
+                reassigned_object
+            }
 
             tainted_object_properties.difference_update(
                 {
@@ -751,20 +1421,78 @@ def analyze_javascript_file(file_path: str) -> list[dict]:
                     )
                 }
             )
-        # Track aliases between objects that contain tainted properties.
-        #
-        # Example:
-        #
-        # const user = {
-        #     name: input
-        # };
-        #
-        # const profile = user;
-        #
-        # element.innerHTML = profile.name;
-        #
-        # If user.name is tainted, profile.name should also be
-        # considered tainted because profile aliases user.
+        # Copy tainted property paths through object spread.
+        object_spread_match = re.search(
+            r"^\s*(?:const|let|var)\s+"
+            r"([A-Za-z_$][\w$]*)\s*=\s*\{(.*)\}\s*;?\s*$",
+            line,
+        )
+
+        if object_spread_match:
+            copied_object = object_spread_match.group(1)
+            object_entries = _split_array_elements(
+                object_spread_match.group(2)
+            )
+
+            for entry in object_entries:
+                spread_match = re.fullmatch(
+                    r"\s*\.\.\.\s*([A-Za-z_$][\w$]*)\s*",
+                    entry,
+                )
+
+                if spread_match:
+                    source_object = spread_match.group(1)
+                    source_prefix = f"{source_object}."
+
+                    for property_reference in list(
+                        tainted_object_properties
+                    ):
+                        if property_reference.startswith(source_prefix):
+                            copied_property = (
+                                f"{copied_object}."
+                                + property_reference[len(source_prefix):]
+                            )
+
+                            tainted_object_properties.add(copied_property)
+
+                    continue
+
+                explicit_property_match = re.match(
+                    r"\s*([A-Za-z_$][\w$]*)\s*:",
+                    entry,
+                )
+
+                if explicit_property_match:
+                    property_name = explicit_property_match.group(1)
+                    copied_prefix = f"{copied_object}.{property_name}"
+
+                    tainted_object_properties.difference_update(
+                        {
+                            property_reference
+                            for property_reference in tainted_object_properties
+                            if property_reference == copied_prefix
+                            or property_reference.startswith(
+                                copied_prefix + "."
+                            )
+                        }
+                    )
+        # Track array aliases as shared groups instead of copying tainted indices.
+        array_alias_match = re.search(
+            r"^\s*(?:const|let|var)\s+"
+            r"([A-Za-z_$][\w$]*)\s*=\s*"
+            r"([A-Za-z_$][\w$]*)\s*;?\s*$",
+            line,
+        )
+
+        if array_alias_match:
+            alias_name = array_alias_match.group(1)
+            original_name = array_alias_match.group(2)
+
+            if original_name in known_array_names:
+                known_array_names.add(alias_name)
+                link_array_alias(alias_name, original_name)
+        # Track aliases between objects, including aliases created
+        # before their properties become tainted.
         object_alias_match = re.search(
             r"^\s*(?:const|let|var)\s+"
             r"([A-Za-z_$][\w$]*)\s*=\s*"
@@ -776,23 +1504,67 @@ def analyze_javascript_file(file_path: str) -> list[dict]:
             alias_name = object_alias_match.group(1)
             original_name = object_alias_match.group(2)
 
+            alias_group = set(
+                object_alias_groups.get(alias_name, {alias_name})
+            )
+            original_group = set(
+                object_alias_groups.get(original_name, {original_name})
+            )
+            merged_group = alias_group | original_group
+
+            for member in merged_group:
+                object_alias_groups[member] = merged_group
+
+            # Synchronize properties already known to be tainted.
             aliased_properties = [
                 property_reference
                 for property_reference in tainted_object_properties
-                if property_reference.startswith(
-                    f"{original_name}."
+                if any(
+                    property_reference.startswith(f"{member}.")
+                    for member in merged_group
                 )
             ]
 
             for property_reference in aliased_properties:
-                property_name = property_reference.split(
-                    ".",
-                    1,
-                )[1]
+                property_name = property_reference.split(".", 1)[1]
 
-                tainted_object_properties.add(
-                    f"{alias_name}.{property_name}"
+                for member in merged_group:
+                    tainted_object_properties.add(
+                        f"{member}.{property_name}"
+                    )
+        # Track reassignment of deeply nested object properties.
+        nested_assignment_match = re.search(
+            r"^\s*((?:[A-Za-z_$][\w$]*\.){2,}[A-Za-z_$][\w$]*)"
+            r"\s*=\s*(.+?)\s*;?\s*$",
+            line,
+        )
+
+        if nested_assignment_match:
+            nested_property_path = nested_assignment_match.group(1)
+            nested_assigned_expression = (
+                nested_assignment_match.group(2).strip()
+            )
+
+            nested_value_is_tainted = (
+                nested_assigned_expression in user_controlled_variables
+                or nested_assigned_expression in tainted_object_properties
+                or bool(
+                    re.search(
+                        r"\b(?:request|req)\."
+                        r"(?:query|body|params)\b|"
+                        r"\bwindow\.location\b",
+                        nested_assigned_expression,
+                    )
                 )
+            )
+
+            if nested_value_is_tainted:
+                tainted_object_properties.add(nested_property_path)
+            elif (
+                not conditional_line_flags[line_number - 1]
+                or line_number - 1 in paired_safe_conditional_lines
+            ):
+                tainted_object_properties.discard(nested_property_path)
         # Update taint when an existing object property is reassigned.
         property_assignment_match = re.search(
             r"^\s*([A-Za-z_$][\w$]*)\.([A-Za-z_$][\w$]*)\s*=\s*(.+?)\s*;?\s*$",
@@ -834,10 +1606,25 @@ def analyze_javascript_file(file_path: str) -> list[dict]:
                 )
             )
 
+            object_aliases = object_alias_groups.get(
+                object_name,
+                {object_name},
+            )
+
             if assigned_value_is_tainted:
-                tainted_object_properties.add(property_reference)
-            else:
-                tainted_object_properties.discard(property_reference)
+                for alias in object_aliases:
+                    tainted_object_properties.add(
+                        f"{alias}.{property_name}"
+                    )
+            elif (
+                not conditional_line_flags[line_number - 1]
+                or line_number - 1 in paired_safe_conditional_lines
+            ):
+                # Only clear taint for an unconditional safe overwrite.
+                for alias in object_aliases:
+                    tainted_object_properties.discard(
+                        f"{alias}.{property_name}"
+                    )
 
 
         object_property_match = re.search(
@@ -866,24 +1653,65 @@ def analyze_javascript_file(file_path: str) -> list[dict]:
                             f"{object_name}.{property_name}"
                         )
                         break
+        # Propagate taint through object destructuring.
+        destructuring_start = re.match(
+            r"\s*(?:const|let|var)\s+\{",
+            line,
+        )
+
+        if destructuring_start:
+            declaration = line
+
+            # Collect the remaining lines of a multiline declaration.
+            for next_index in range(line_number, len(lines)):
+                if re.search(
+                    r"\}\s*=\s*[A-Za-z_$][\w$]*\s*;?\s*$",
+                    declaration,
+                ):
+                    break
+
+                declaration += "\n" + lines[next_index]
+
+            object_destructuring_match = re.fullmatch(
+                r"\s*(?:const|let|var)\s+"
+                r"\{\s*(.*?)\s*\}\s*=\s*"
+                r"([A-Za-z_$][\w$]*)\s*;?\s*",
+                declaration,
+                re.DOTALL,
+            )
+
+            if object_destructuring_match:
+                destructured_properties = (
+                    object_destructuring_match.group(1)
+                )
+                object_name = object_destructuring_match.group(2)
+
+                _propagate_nested_object_destructuring(
+                    destructured_properties,
+                    object_name,
+                    tainted_object_properties,
+                    user_controlled_variables,
+                )
+
+
         # Detect dangerous JavaScript HTML/document sinks
         # when their input is user-controlled.
         xss_patterns = [
             (
-                r"\.innerHTML\s*=\s*([A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)?)\s*;?",
+                r"\.innerHTML\s*=\s*([A-Za-z_$][\w$]*(?:\[\s*\d+\s*\]|\.[A-Za-z_$][\w$]*)*)\s*;?",
                 "JavaScript innerHTML assignment detected.",
             ),
             (
-                r"\.outerHTML\s*=\s*([A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)?)\s*;?",
+                r"\.outerHTML\s*=\s*([A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*)\s*;?",
                 "JavaScript outerHTML assignment detected.",
             ),
             (
                r"\.insertAdjacentHTML\s*\(\s*[^,]+,\s*"
-               r"([A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)?)\s*\)",
+               r"([A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*)\s*\)",
                "JavaScript insertAdjacentHTML() call detected.",
             ),
             (
-                r"\bdocument\.write\s*\(\s*([A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)?)\s*\)",
+                r"\bdocument\.write\s*\(\s*([A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*)\s*\)",
                 "JavaScript document.write() call detected.",
             ),
         ]
@@ -908,19 +1736,39 @@ def analyze_javascript_file(file_path: str) -> list[dict]:
         for pattern, evidence in xss_patterns:
             match = re.search(pattern, line)
 
-            if (
-                match
-                and (
-                    match.group(1) in effective_tainted_variables
-                    or match.group(1) in tainted_object_properties
-                )
-            ):
-                finding = create_xss_finding(
-                    file_path=file_path,
-                    line_number=line_number,
-                    evidence=evidence,
+            if match:
+                matched_expression = match.group(1)
+
+                is_tainted = (
+                    matched_expression in effective_tainted_variables
+                    or matched_expression in tainted_object_properties
                 )
 
-                findings.append(finding)
+                array_index_match = re.fullmatch(
+                    r"([A-Za-z_$][\w$]*)\[\s*(\d+)\s*\]",
+                    matched_expression,
+                )
+
+                if array_index_match:
+                    array_name = array_index_match.group(1)
+                    array_index = int(array_index_match.group(2))
+
+                    is_tainted = (
+                        is_tainted
+                        or array_name in effective_tainted_variables
+                        or any(
+                            (member, array_index) in tainted_array_indices
+                            for member in get_array_alias_group(array_name)
+                        )
+                    )
+
+                if is_tainted:
+                    finding = create_xss_finding(
+                        file_path=file_path,
+                        line_number=line_number,
+                        evidence=evidence,
+                    )
+
+                    findings.append(finding)
 
     return findings
